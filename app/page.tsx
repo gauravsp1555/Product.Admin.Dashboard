@@ -1,182 +1,318 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
-import { useRouter } from "next/navigation";
-import axiosInstance from "../utils/axios";
+import { Suspense, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
+import DeleteConfirmModal from "@/components/DeleteConfirmModal";
+import Pagination from "@/components/Pagination";
+import ProductFormModal from "@/components/ProductFormModal";
+import ProductList from "@/components/ProductList";
+import SearchFilterBar from "@/components/SearchFilterBar";
+import {
+  createProduct,
+  deleteProduct,
+  getApiErrorMessage,
+  getCategories,
+  getProducts,
+  updateProduct,
+} from "@/services/products";
+import type { Category, Product, ProductFormValues } from "@/types/product";
+import { isRequestCanceled } from "@/utils/axios";
 
-interface Product {
-  id: number;
-  title: string;
-  category: string;
-  price: number;
-  rating: number;
-  stock: number;
-  thumbnail: string;
+const ALLOWED_LIMITS = [10, 20, 50] as const;
+const ALLOWED_SORTS = new Set([
+  "price-asc",
+  "price-desc",
+  "rating-desc",
+  "rating-asc",
+  "title-asc",
+  "title-desc",
+]);
+
+function parsePositiveInt(raw: string | null, fallback: number): number {
+  if (!raw || !/^\d+$/.test(raw)) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= 1 ? parsed : fallback;
 }
 
-interface Category {
-  slug: string;
-  name: string;
+function parseLimit(raw: string | null): number {
+  const parsed = parsePositiveInt(raw, 10);
+  return (ALLOWED_LIMITS as readonly number[]).includes(parsed) ? parsed : 10;
 }
 
-export default function Dashboard() {
+function parseSort(raw: string | null): string {
+  return raw && ALLOWED_SORTS.has(raw) ? raw : "";
+}
+
+const subscribeToStorage = (callback: () => void) => {
+  window.addEventListener("storage", callback);
+  return () => window.removeEventListener("storage", callback);
+};
+const getTokenSnapshot = () => localStorage.getItem("token");
+const getServerTokenSnapshot = () => undefined;
+
+function PageLoader() {
+  return (
+    <div className="min-h-screen flex items-center justify-center bg-gray-50">
+      <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-indigo-600" />
+    </div>
+  );
+}
+
+function DashboardContent() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const token = useSyncExternalStore(subscribeToStorage, getTokenSnapshot, getServerTokenSnapshot);
+
+  // Sanitized URL-driven query state
+  const urlPage = parsePositiveInt(searchParams.get("page"), 1);
+  const urlLimit = parseLimit(searchParams.get("limit"));
+  const urlSearch = searchParams.get("search") || "";
+  const urlCategory = urlSearch ? "" : searchParams.get("category") || "";
+  const urlSortBy = parseSort(searchParams.get("sortBy"));
+
+  const [searchInput, setSearchInput] = useState(urlSearch);
   const [products, setProducts] = useState<Product[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
+  const [totalItems, setTotalItems] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState("");
+  const [reloadTick, setReloadTick] = useState(0);
 
-  // State for pagination, search, and filtering
-  const [currentPage, setCurrentPage] = useState(1);
-  const [limit, setLimit] = useState(10);
-  const [totalItems, setTotalItems] = useState(0);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [selectedCategory, setSelectedCategory] = useState("");
-  const [sortBy, setSortBy] = useState("");
-
-  // State for Add, Edit, and Delete operations
+  // Modal states
   const [isFormOpen, setIsFormOpen] = useState(false);
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
-  const [formData, setFormData] = useState({ title: "", category: "", price: 0, stock: 0 });
-  const [productToDelete, setProductToDelete] = useState<number | null>(null);
+  const [formError, setFormError] = useState("");
+  const [productToDelete, setProductToDelete] = useState<Product | null>(null);
+  const [deleteError, setDeleteError] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  const router = useRouter();
-  const isMounted = useRef(false);
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const activeRequestIdRef = useRef(0);
 
-  useEffect(() => {
-    const token = localStorage.getItem("token");
-    if (!token) {
-      router.push("/login");
-      return;
-    }
-    fetchCategories();
-    const urlParams = new URLSearchParams(window.location.search);
-    setCurrentPage(parseInt(urlParams.get("page") || "1", 10));
-    setLimit(parseInt(urlParams.get("limit") || "10", 10));
-    setSearchQuery(urlParams.get("search") || "");
-    setSelectedCategory(urlParams.get("category") || "");
-    setSortBy(urlParams.get("sortBy") || "");
-    isMounted.current = true;
-  }, []);
-
-  useEffect(() => {
-    if (!isMounted.current) return;
-    const delayDebounceFn = setTimeout(() => {
-      fetchProducts(currentPage, limit, searchQuery, selectedCategory, sortBy);
-    }, 500);
-    return () => clearTimeout(delayDebounceFn);
-  }, [searchQuery, currentPage, limit, selectedCategory, sortBy]);
-
-  const fetchCategories = async () => {
-    try {
-      const res = await axiosInstance.get("/products/categories");
-      if (res.data && res.data.length > 0) {
-        const formattedCategories = typeof res.data[0] === 'string'
-          ? res.data.map((c: string) => ({ slug: c, name: c })) : res.data;
-        setCategories(formattedCategories);
-      }
-    } catch (error) {
-      console.error("Error fetching categories");
-    }
-  };
-
-  const fetchProducts = async (page: number, currentLimit: number, search: string, category: string, sort: string) => {
-    setIsLoading(true);
-    setError("");
-    try {
-      const skip = (page - 1) * currentLimit;
-      let endpoint = "/products";
-      if (search) endpoint = `/products/search?q=${search}`;
-      else if (category) endpoint = `/products/category/${category}`;
-
-      const separator = endpoint.includes('?') ? '&' : '?';
-      endpoint += `${separator}limit=${currentLimit}&skip=${skip}`;
-      if (sort) {
-        const [field, order] = sort.split('-');
-        endpoint += `&sortBy=${field}&order=${order}`;
-      }
-
-      const res = await axiosInstance.get(endpoint);
-      setProducts(res.data.products);
-      setTotalItems(res.data.total);
+  const updateUrlParams = useCallback(
+    (overrides: {
+      page?: number;
+      limit?: number;
+      search?: string;
+      category?: string;
+      sortBy?: string;
+    }) => {
+      const nextPage = overrides.page ?? urlPage;
+      const nextLimit = overrides.limit ?? urlLimit;
+      const nextSearch = overrides.search !== undefined ? overrides.search : urlSearch;
+      const nextCategory =
+        nextSearch.trim() !== ""
+          ? ""
+          : overrides.category !== undefined
+            ? overrides.category
+            : urlCategory;
+      const nextSortBy = overrides.sortBy !== undefined ? overrides.sortBy : urlSortBy;
 
       const params = new URLSearchParams();
-      params.set("page", page.toString());
-      params.set("limit", currentLimit.toString());
-      if (search) params.set("search", search);
-      if (category) params.set("category", category);
-      if (sort) params.set("sortBy", sort);
+      params.set("page", String(Math.max(1, nextPage)));
+      params.set("limit", String(nextLimit));
+      if (nextSearch.trim()) params.set("search", nextSearch.trim());
+      if (nextCategory) params.set("category", nextCategory);
+      if (nextSortBy) params.set("sortBy", nextSortBy);
+
       router.replace(`/?${params.toString()}`);
-    } catch (err) {
-      setError("Failed to fetch products.");
-    } finally {
-      setIsLoading(false);
+    },
+    [router, urlCategory, urlLimit, urlPage, urlSearch, urlSortBy]
+  );
+
+  // Redirect unauthenticated users
+  useEffect(() => {
+    if (token === null) {
+      router.replace("/login");
     }
+  }, [router, token]);
+
+  // Normalize invalid raw URL parameters (e.g. ?page=abc or ?limit=999)
+  useEffect(() => {
+    if (!token) return;
+    const rawPage = searchParams.get("page");
+    const rawLimit = searchParams.get("limit");
+    const rawSort = searchParams.get("sortBy");
+    const rawCategory = searchParams.get("category");
+
+    const needsNormalization =
+      (rawPage !== null && String(urlPage) !== rawPage) ||
+      (rawLimit !== null && String(urlLimit) !== rawLimit) ||
+      (rawSort !== null && urlSortBy !== rawSort) ||
+      (Boolean(urlSearch) && Boolean(rawCategory));
+
+    if (needsNormalization) {
+      updateUrlParams({});
+    }
+  }, [searchParams, token, updateUrlParams, urlLimit, urlPage, urlSearch, urlSortBy]);
+
+  // Fetch categories once authenticated
+  useEffect(() => {
+    if (!token) return;
+    const controller = new AbortController();
+    getCategories(controller.signal)
+      .then((list) => setCategories(list))
+      .catch((err) => {
+        if (!isRequestCanceled(err)) {
+          console.error("Error fetching categories:", err);
+        }
+      });
+    return () => controller.abort();
+  }, [token]);
+
+  // Fetch products whenever URL query params change, aborting any stale request
+  useEffect(() => {
+    if (!token) return;
+
+    const controller = new AbortController();
+    const requestId = ++activeRequestIdRef.current;
+
+    const loadProducts = async () => {
+      setIsLoading(true);
+      setError("");
+
+      try {
+        const data = await getProducts({
+          page: urlPage,
+          limit: urlLimit,
+          search: urlSearch,
+          category: urlCategory,
+          sortBy: urlSortBy,
+          signal: controller.signal,
+        });
+
+        if (controller.signal.aborted || requestId !== activeRequestIdRef.current) {
+          return;
+        }
+
+        // Clamp out-of-range page numbers like ?page=999
+        const maxPage = Math.max(1, Math.ceil(data.total / urlLimit));
+        if (data.total > 0 && urlPage > maxPage) {
+          updateUrlParams({ page: maxPage });
+          return;
+        }
+
+        setProducts(data.products);
+        setTotalItems(data.total);
+      } catch (err) {
+        if (isRequestCanceled(err) || requestId !== activeRequestIdRef.current) {
+          return;
+        }
+        setError(getApiErrorMessage(err, "Failed to fetch products."));
+      } finally {
+        if (!controller.signal.aborted && requestId === activeRequestIdRef.current) {
+          setIsLoading(false);
+        }
+      }
+    };
+
+    loadProducts();
+
+    return () => {
+      controller.abort();
+    };
+  }, [reloadTick, token, updateUrlParams, urlCategory, urlLimit, urlPage, urlSearch, urlSortBy]);
+
+  // Cleanup pending search debounce timer on unmount
+  useEffect(() => {
+    return () => {
+      if (debounceTimerRef.current) {
+        clearTimeout(debounceTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleSearchChange = (value: string) => {
+    setSearchInput(value);
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+    }
+    debounceTimerRef.current = setTimeout(() => {
+      updateUrlParams({ search: value, category: "", page: 1 });
+    }, 500);
   };
 
-  // --- Add, Edit, Delete operations ---
-  const handleOpenForm = (product?: Product) => {
-    if (product) {
-      setEditingProduct(product);
-      setFormData({ title: product.title, category: product.category, price: product.price, stock: product.stock });
-    } else {
-      setEditingProduct(null);
-      setFormData({ title: "", category: "", price: 0, stock: 0 });
+  const handleCategoryChange = (category: string) => {
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
     }
+    setSearchInput("");
+    updateUrlParams({ category, search: "", page: 1 });
+  };
+
+  const handleSortChange = (sortBy: string) => {
+    updateUrlParams({ sortBy, page: 1 });
+  };
+
+  const handleClearFilters = () => {
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+    }
+    setSearchInput("");
+    updateUrlParams({ search: "", category: "", sortBy: "", page: 1 });
+  };
+
+  const handleOpenForm = (product?: Product) => {
+    setFormError("");
+    setEditingProduct(product ?? null);
     setIsFormOpen(true);
   };
 
-  const handleFormSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleFormSubmit = async (values: ProductFormValues) => {
     setIsSubmitting(true);
+    setFormError("");
     try {
       if (editingProduct) {
-        // API call to edit product (Edit)
-        const res = await axiosInstance.put(`/products/${editingProduct.id}`, formData);
-        setProducts(products.map(p => p.id === editingProduct.id ? { ...p, ...res.data } : p));
+        const updated = await updateProduct(editingProduct.id, values);
+        setProducts((prev) =>
+          prev.map((p) => (p.id === editingProduct.id ? { ...p, ...updated, ...values } : p))
+        );
       } else {
-        // API call to add new product (Add)
-        const res = await axiosInstance.post('/products/add', formData);
-        setProducts([{ ...res.data, thumbnail: 'https://cdn.dummyjson.com/product-images/1/thumbnail.jpg', rating: 0 }, ...products]);
+        const created = await createProduct(values);
+        const newProduct: Product = {
+          ...created,
+          title: values.title,
+          category: values.category,
+          price: values.price,
+          stock: values.stock,
+          rating: created.rating ?? 0,
+          thumbnail:
+            created.thumbnail || "https://cdn.dummyjson.com/product-images/1/thumbnail.jpg",
+        };
+        setProducts((prev) => [newProduct, ...prev]);
+        setTotalItems((prev) => prev + 1);
       }
       setIsFormOpen(false);
-    } catch (error) {
-      alert("Something went wrong while saving data!");
+    } catch (err) {
+      setFormError(getApiErrorMessage(err, "Failed to save product. Please try again."));
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  const handleDelete = async () => {
+  const handleDeleteConfirm = async () => {
     if (!productToDelete) return;
     setIsSubmitting(true);
+    setDeleteError("");
     try {
-      // API call to delete product (Delete)
-      await axiosInstance.delete(`/products/${productToDelete}`);
-      setProducts(products.filter(p => p.id !== productToDelete));
+      await deleteProduct(productToDelete.id);
+      setProducts((prev) => prev.filter((p) => p.id !== productToDelete.id));
+      setTotalItems((prev) => Math.max(0, prev - 1));
       setProductToDelete(null);
-    } catch (error) {
-      alert("Failed to delete product!");
+    } catch (err) {
+      setDeleteError(getApiErrorMessage(err, "Failed to delete product. Please try again."));
     } finally {
       setIsSubmitting(false);
     }
-  };
-
-  const navigateToDetails = (id: number) => {
-    router.push(`/products/${id}`);
   };
 
   const handleLogout = () => {
     localStorage.removeItem("token");
-    router.push("/login");
+    router.replace("/login");
   };
 
-  if (isLoading && products.length === 0 && !searchQuery && !selectedCategory) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-gray-50">
-        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-indigo-600"></div>
-      </div>
-    );
+  if (!token) {
+    return <PageLoader />;
   }
 
   return (
@@ -186,12 +322,14 @@ export default function Dashboard() {
           <h1 className="text-2xl font-bold text-gray-900">Products Dashboard</h1>
           <div className="flex gap-4 w-full sm:w-auto">
             <button
+              type="button"
               onClick={() => handleOpenForm()}
               className="flex-1 sm:flex-none px-4 py-2 text-sm text-white bg-indigo-600 hover:bg-indigo-700 rounded-md transition-colors shadow-sm font-medium"
             >
               + Add Product
             </button>
             <button
+              type="button"
               onClick={handleLogout}
               className="px-4 py-2 text-sm text-red-600 bg-red-50 hover:bg-red-100 rounded-md transition-colors font-medium"
             >
@@ -200,176 +338,74 @@ export default function Dashboard() {
           </div>
         </div>
 
-        {/* Search and Filters */}
-        <div className="mb-6 bg-white p-4 rounded-lg shadow-sm border border-gray-200 flex flex-col md:flex-row gap-4">
-          <div className="relative flex-1">
-            <input
-              type="text"
-              placeholder="Search products..."
-              value={searchQuery}
-              onChange={(e) => { setSearchQuery(e.target.value); setSelectedCategory(""); setCurrentPage(1); }}
-              className="w-full pl-10 pr-4 py-2.5 border border-gray-300 rounded-md focus:ring-2 focus:ring-indigo-500 focus:outline-none text-gray-900 text-sm"
-            />
-            <div className="absolute left-3 top-3 text-gray-400">
-              <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
-              </svg>
-            </div>
-          </div>
-          <div className="flex flex-col sm:flex-row gap-4">
-            <select
-              value={selectedCategory}
-              onChange={(e) => { setSelectedCategory(e.target.value); setSearchQuery(""); setCurrentPage(1); }}
-              className="px-4 py-2.5 border border-gray-300 rounded-md focus:ring-2 focus:ring-indigo-500 focus:outline-none text-gray-900 text-sm bg-white"
-            >
-              <option value="">All Categories</option>
-              {categories.map((cat, idx) => <option key={idx} value={cat.slug}>{cat.name}</option>)}
-            </select>
-            <select
-              value={sortBy}
-              onChange={(e) => { setSortBy(e.target.value); setCurrentPage(1); }}
-              className="px-4 py-2.5 border border-gray-300 rounded-md focus:ring-2 focus:ring-indigo-500 focus:outline-none text-gray-900 text-sm bg-white"
-            >
-              <option value="">Sort by: Default</option>
-              <option value="price-asc">Price: Low to High</option>
-              <option value="price-desc">Price: High to Low</option>
-              <option value="rating-desc">Rating: High to Low</option>
-              <option value="title-asc">Title: A to Z</option>
-            </select>
-          </div>
-        </div>
+        <SearchFilterBar
+          searchValue={searchInput}
+          selectedCategory={urlCategory}
+          sortBy={urlSortBy}
+          categories={categories}
+          onSearchChange={handleSearchChange}
+          onCategoryChange={handleCategoryChange}
+          onSortChange={handleSortChange}
+        />
 
-        {/* Main Products List */}
-        {error ? (
-          <div className="bg-white p-8 rounded-lg shadow-sm border border-gray-100 text-center text-red-600">{error}</div>
-        ) : (
-          <>
-            <div className="hidden md:block bg-white rounded-lg shadow-sm border border-gray-200 overflow-hidden relative">
-              {isLoading && <div className="absolute inset-0 bg-white/50 flex items-center justify-center z-10"><div className="animate-spin rounded-full h-8 w-8 border-b-2 border-indigo-600"></div></div>}
-              <table className="min-w-full divide-y divide-gray-200">
-                <thead className="bg-gray-50">
-                  <tr>
-                    <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase">Product</th>
-                    <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase">Category</th>
-                    <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase">Price</th>
-                    <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase">Stock</th>
-                    <th className="px-6 py-3 text-right text-xs font-medium text-gray-500 uppercase">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="bg-white divide-y divide-gray-200">
-                  {products.map((product) => (
-                    <tr key={product.id} onClick={() => navigateToDetails(product.id)} className="hover:bg-gray-50 cursor-pointer transition-colors">
-                      <td className="px-6 py-4 flex items-center gap-3">
-                        <img src={product.thumbnail} alt={product.title} className="w-10 h-10 rounded-md object-cover" />
-                        <span className="text-sm font-medium text-gray-900">{product.title}</span>
-                      </td>
-                      <td className="px-6 py-4 text-sm text-gray-500">{product.category}</td>
-                      <td className="px-6 py-4 text-sm text-gray-900">${product.price}</td>
-                      <td className="px-6 py-4 text-sm text-gray-500">{product.stock}</td>
-                      <td className="px-6 py-4 text-right text-sm font-medium">
-                        <button
-                          onClick={(e) => { e.stopPropagation(); handleOpenForm(product); }}
-                          className="text-indigo-600 hover:text-indigo-900 mr-4"
-                        >Edit</button>
-                        <button
-                          onClick={(e) => { e.stopPropagation(); setProductToDelete(product.id); }}
-                          className="text-red-600 hover:text-red-900"
-                        >Delete</button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+        <ProductList
+          products={products}
+          isLoading={isLoading}
+          error={error}
+          hasActiveFilters={Boolean(urlSearch || urlCategory || urlSortBy)}
+          onRetry={() => setReloadTick((t) => t + 1)}
+          onClearFilters={handleClearFilters}
+          onSelectProduct={(id) => router.push(`/products/${id}`)}
+          onEdit={(product) => handleOpenForm(product)}
+          onDelete={(product) => {
+            setDeleteError("");
+            setProductToDelete(product);
+          }}
+        />
 
-            <div className="grid grid-cols-1 gap-4 md:hidden relative">
-              {isLoading && <div className="absolute inset-0 bg-white/50 flex items-center justify-center z-10"><div className="animate-spin rounded-full h-8 w-8 border-b-2 border-indigo-600"></div></div>}
-              {products.map((product) => (
-                <div key={product.id} onClick={() => navigateToDetails(product.id)} className="bg-white p-4 rounded-lg shadow-sm border border-gray-200 cursor-pointer">
-                  <div className="flex gap-4">
-                    <img src={product.thumbnail} alt={product.title} className="w-20 h-20 rounded-md object-cover" />
-                    <div className="flex-1">
-                      <h3 className="text-sm font-medium text-gray-900">{product.title}</h3>
-                      <p className="text-xs text-gray-500 mb-2">{product.category}</p>
-                      <div className="flex justify-between items-center mt-2">
-                        <span className="text-sm font-bold text-gray-900">${product.price}</span>
-                        <span className="text-xs px-2 py-1 bg-green-50 text-green-700 rounded-full">Stock: {product.stock}</span>
-                      </div>
-                    </div>
-                  </div>
-                  <div className="mt-4 pt-4 border-t border-gray-100 flex justify-end gap-4">
-                    <button onClick={(e) => { e.stopPropagation(); handleOpenForm(product); }} className="text-sm text-indigo-600 font-medium">Edit</button>
-                    <button onClick={(e) => { e.stopPropagation(); setProductToDelete(product.id); }} className="text-sm text-red-600 font-medium">Delete</button>
-                  </div>
-                </div>
-              ))}
-            </div>
-
-            {/* Pagination */}
-            <div className="mt-6 flex flex-col sm:flex-row items-center justify-between bg-white px-4 py-3 border border-gray-200 rounded-lg shadow-sm gap-4">
-              <div className="flex items-center gap-2 w-full sm:w-auto">
-                <label className="text-sm text-gray-700">Per page:</label>
-                <select value={limit} onChange={(e) => { setLimit(parseInt(e.target.value)); setCurrentPage(1); }} className="border border-gray-300 rounded-md text-sm py-1.5 px-3 text-gray-900">
-                  <option value={10}>10</option>
-                  <option value={20}>20</option>
-                  <option value={50}>50</option>
-                </select>
-              </div>
-              <div className="flex gap-2 w-full sm:w-auto">
-                <button onClick={() => setCurrentPage(p => p - 1)} disabled={currentPage === 1 || isLoading} className="flex-1 sm:flex-none px-4 py-2 text-sm text-gray-900 border rounded-md disabled:opacity-50">Previous</button>
-                <button onClick={() => setCurrentPage(p => p + 1)} disabled={currentPage * limit >= totalItems || isLoading} className="flex-1 sm:flex-none px-4 py-2 text-sm text-gray-900 border rounded-md disabled:opacity-50">Next</button>
-              </div>
-            </div>
-          </>
+        {!error && (
+          <Pagination
+            currentPage={urlPage}
+            limit={urlLimit}
+            totalItems={totalItems}
+            itemsOnPage={products.length}
+            isLoading={isLoading}
+            onPageChange={(page) => updateUrlParams({ page })}
+            onLimitChange={(limit) => updateUrlParams({ limit, page: 1 })}
+          />
         )}
       </div>
 
-      {/* Form Modal for adding/editing product */}
       {isFormOpen && (
-        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
-          <div className="bg-white rounded-lg p-6 w-full max-w-md shadow-xl">
-            <h2 className="text-xl font-bold mb-4 text-gray-900">{editingProduct ? "Edit Product" : "Add New Product"}</h2>
-            <form onSubmit={handleFormSubmit} className="space-y-4">
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Title</label>
-                <input required type="text" value={formData.title} onChange={e => setFormData({ ...formData, title: e.target.value })} className="w-full p-2 border rounded-md text-gray-900 outline-none focus:ring-2 focus:ring-indigo-500" />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Category</label>
-                <input required type="text" value={formData.category} onChange={e => setFormData({ ...formData, category: e.target.value })} className="w-full p-2 border rounded-md text-gray-900 outline-none focus:ring-2 focus:ring-indigo-500" />
-              </div>
-              <div className="flex gap-4">
-                <div className="flex-1">
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Price ($)</label>
-                  <input required type="number" min="0" step="0.01" value={formData.price} onChange={e => setFormData({ ...formData, price: parseFloat(e.target.value) })} className="w-full p-2 border rounded-md text-gray-900 outline-none focus:ring-2 focus:ring-indigo-500" />
-                </div>
-                <div className="flex-1">
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Stock</label>
-                  <input required type="number" min="0" value={formData.stock} onChange={e => setFormData({ ...formData, stock: parseInt(e.target.value) })} className="w-full p-2 border rounded-md text-gray-900 outline-none focus:ring-2 focus:ring-indigo-500" />
-                </div>
-              </div>
-              <div className="flex justify-end gap-3 mt-6">
-                <button type="button" onClick={() => setIsFormOpen(false)} className="px-4 py-2 text-gray-700 bg-gray-100 rounded-md hover:bg-gray-200">Cancel</button>
-                <button type="submit" disabled={isSubmitting} className="px-4 py-2 text-white bg-indigo-600 rounded-md hover:bg-indigo-700 disabled:opacity-50">{isSubmitting ? "Saving..." : "Save Product"}</button>
-              </div>
-            </form>
-          </div>
-        </div>
+        <ProductFormModal
+          key={editingProduct ? `edit-${editingProduct.id}` : "create-product"}
+          editingProduct={editingProduct}
+          categories={categories}
+          isSubmitting={isSubmitting}
+          submitError={formError}
+          onClose={() => setIsFormOpen(false)}
+          onSubmit={handleFormSubmit}
+        />
       )}
 
-      {/* Confirmation Modal for deleting product */}
-      {productToDelete && (
-        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
-          <div className="bg-white rounded-lg p-6 w-full max-w-sm shadow-xl text-center">
-            <h3 className="text-lg font-bold text-gray-900 mb-2">Delete Product?</h3>
-            <p className="text-gray-500 mb-6 text-sm">Are you sure you want to delete this product?</p>
-            <div className="flex justify-center gap-3">
-              <button onClick={() => setProductToDelete(null)} className="px-4 py-2 text-gray-700 bg-gray-100 rounded-md hover:bg-gray-200">Cancel</button>
-              <button onClick={handleDelete} disabled={isSubmitting} className="px-4 py-2 text-white bg-red-600 rounded-md hover:bg-red-700 disabled:opacity-50">{isSubmitting ? "Deleting..." : "Yes, Delete"}</button>
-            </div>
-          </div>
-        </div>
-      )}
+      <DeleteConfirmModal
+        product={productToDelete}
+        isSubmitting={isSubmitting}
+        error={deleteError}
+        onCancel={() => {
+          setDeleteError("");
+          setProductToDelete(null);
+        }}
+        onConfirm={handleDeleteConfirm}
+      />
     </div>
+  );
+}
+
+export default function Dashboard() {
+  return (
+    <Suspense fallback={<PageLoader />}>
+      <DashboardContent />
+    </Suspense>
   );
 }
